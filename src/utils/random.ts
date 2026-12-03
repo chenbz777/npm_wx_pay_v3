@@ -1,9 +1,11 @@
+import * as crypto from 'crypto';
+
 const numberStr = '1234567890';
 const lowerCaseStr = 'abcdefghijklmnopqrstuvwxyz';
 const upperCaseStr = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
 /**
- * @description 随机函数
+ * @description 密码学安全随机函数
  * @param length {number} - 随机长度
  * @param chars {string} - 随机字符串(从这里随机取值)
  * @author chenbingze
@@ -11,7 +13,9 @@ const upperCaseStr = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
  */
 const random = (length: number, chars: string) => {
   let result = '';
-  for (let i = length; i > 0; --i) result += chars[Math.floor(Math.random() * chars.length)];
+  for (let i = length; i > 0; --i) {
+    result += chars[crypto.randomInt(0, chars.length)];
+  }
   return result;
 };
 

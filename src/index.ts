@@ -1,17 +1,26 @@
-// 导入uuid
-import { v4 as uuid } from 'uuid';
 // 导入crypto
 import * as crypto from 'crypto';
 // 导入工具类
 import { random, request, date } from "./utils";
 // 导入接口
-import { IConfig, IKey, IRefundWay, ITransferDetailItem, } from './interfaceData';
+import {
+  HttpMethod,
+  IAppPayParams,
+  IConfig,
+  IKey,
+  INotifyHeaders,
+  INotifyResult,
+  IRefundWay,
+  IResponse,
+  ITransferBillParams,
+  ITransferDetailItem,
+} from './interfaceData';
 
 
 /**
  * [官方文档](https://pay.weixin.qq.com/wiki/doc/apiv3/index.shtml)
  */
-export class WxPayV3 {
+class WxPayV3 {
 
   constructor(config: IConfig) {
 
@@ -61,18 +70,19 @@ export class WxPayV3 {
    * @author chenbz
    * @date 2022-09-28
    */
-  getAuthorization(method: string = 'GET', url: string, body: string | object = ''): string {
+  getAuthorization(method: string = 'GET', url: string, body?: string | object): string {
     const { mchId, serialNo } = this.config;
 
+    const upperMethod = method.toUpperCase();
     const timeStamp = date.getTimestamp10();
     const nonceStr = random.str(32);
 
-    const signatureData: IKey = { method, url, timestamp: timeStamp, nonce_str: nonceStr };
+    const signatureData: IKey = { method: upperMethod, url, timestamp: timeStamp, nonce_str: nonceStr };
 
-    if (method === 'GET') {
+    if (upperMethod === 'GET' || body === undefined || body === '') {
       signatureData.body = '';
     } else {
-      signatureData.body = JSON.stringify(body);
+      signatureData.body = typeof body === 'string' ? body : JSON.stringify(body);
     }
 
     const signature = this.createSignature(signatureData);
@@ -81,50 +91,115 @@ export class WxPayV3 {
   }
 
   /**
+   * @desc 通用已签名请求入口（用于调用 SDK 尚未封装的任意微信支付 V3 接口）
+   * @param method {HttpMethod} 请求方法（GET / POST / PUT / DELETE）
+   * @param url {string} 微信支付 V3 接口路径（以 /v3/ 开头，GET 参数直接拼在 url 中）
+   * @param data {object | string} 可选，请求体参数（POST / PUT / DELETE 时传入）
+   * @param extraHeaders {Record<string, string>} 可选，附加请求头（如 Wechatpay-Serial）
+   * @return Promise<IResponse<T>>
+   */
+  request<T = any>(
+    method: HttpMethod,
+    url: string,
+    data?: object | string,
+    extraHeaders?: Record<string, string>
+  ): Promise<IResponse<T>> {
+    const upperMethod = method.toUpperCase();
+    const headers: Record<string, string> = {
+      ...extraHeaders,
+      Authorization: this.getAuthorization(upperMethod, url, data),
+    };
+
+    switch (upperMethod) {
+      case 'GET':
+        return request.get(url, {}, headers);
+      case 'POST':
+        return request.post(url, data, headers);
+      case 'PUT':
+        return request.put(url, data, headers);
+      case 'DELETE':
+        return request.destroy(url, data, headers);
+      default:
+        return Promise.reject(new Error(`不支持的请求方法: ${method}`));
+    }
+  }
+
+  /**
    * @desc 验证签名
    * @param signature {string} 签名 => http请求头['wechatpay-signature']
    * @param timestamp {string} 时间戳 => http请求头['wechatpay-timestamp']
    * @param nonce {string} 随机字符串 => http请求头['wechatpay-nonce']
-   * @param data {object} 回调数据 => 应答主体
+   * @param data {string | object} 回调原始请求体字符串（推荐 rawBody），兼容传入 object
+   * @param platformPublicKey {string} 可选，微信支付平台证书公钥或微信支付公钥，不传则取 config.platformPublicKey || config.publicKey
    * @return boolean
    * @author chenbz
    * @date 2022-09-28
    */
-  verifySignature(signature: string, timestamp: string, nonce: string, data: object): boolean {
-    const { publicKey } = this.config;
+  verifySignature(
+    signature: string,
+    timestamp: string,
+    nonce: string,
+    data: string | object,
+    platformPublicKey?: string
+  ): boolean {
+    const publicKey = platformPublicKey || this.config.platformPublicKey || this.config.publicKey;
+    if (!publicKey) {
+      throw new Error('缺少微信支付平台证书公钥（platformPublicKey / publicKey）');
+    }
 
-    const signatureStr: string = `${timestamp}\n${nonce}\n${JSON.stringify(data)}\n`;
+    const bodyStr = typeof data === 'string' ? data : JSON.stringify(data);
+    const signatureStr: string = `${timestamp}\n${nonce}\n${bodyStr}\n`;
 
     return crypto.createVerify('RSA-SHA256')
-      .update(signatureStr)
+      .update(signatureStr, 'utf-8')
       .verify(publicKey, signature, 'base64');
   }
 
   /**
+   * @desc 使用微信支付平台证书公钥加密敏感信息（RSAES-OAEP with SHA-1）
+   * @param plaintext {string} 明文字符串
+   * @param platformPublicKey {string} 可选，微信支付平台证书公钥，不传则取 config.platformPublicKey || config.publicKey
+   * @return string Base64 密文
+   */
+  encryptSensitiveData(plaintext: string, platformPublicKey?: string): string {
+    const publicKey = platformPublicKey || this.config.platformPublicKey || this.config.publicKey;
+    if (!publicKey) {
+      throw new Error('缺少微信支付平台证书公钥（platformPublicKey / publicKey），无法加密敏感信息');
+    }
+
+    return crypto.publicEncrypt(
+      {
+        key: publicKey,
+        padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+        oaepHash: 'sha1',
+      },
+      Buffer.from(plaintext, 'utf-8')
+    ).toString('base64');
+  }
+
+  /**
    * @desc 解密AES
-   * @param cipherText {string} 密文
+   * @param cipherText {string} 密文（Base64）
    * @param add {string} associated_data字符串
    * @param iv {string} nonce字符串
-   * @return object
+   * @return Record<string, any> | string
    * @author chenbz
    * @date 2022-09-28
    */
-  decryptAES(cipherText: string, add: string, iv: string): object {
+  decryptAES(cipherText: string, add: string, iv: string): Record<string, any> | string {
     const { apiKeyV3 } = this.config;
-
-    cipherText = decodeURIComponent(cipherText);
 
     const ciphertext = Buffer.from(cipherText, 'base64');
 
-    const authTag = ciphertext.slice(ciphertext.length - 16);
-    const data = ciphertext.slice(0, ciphertext.length - 16);
+    const authTag = ciphertext.subarray(ciphertext.length - 16);
+    const data = ciphertext.subarray(0, ciphertext.length - 16);
 
     const decipher = crypto.createDecipheriv('aes-256-gcm', apiKeyV3, iv);
     decipher.setAuthTag(authTag);
-    decipher.setAAD(Buffer.from(add));
+    decipher.setAAD(Buffer.from(add, 'utf-8'));
 
-    let decryptedText: any = decipher.update(data, undefined, 'utf-8');
-    decryptedText += decipher.final();
+    let decryptedText = decipher.update(data, undefined, 'utf-8');
+    decryptedText += decipher.final('utf-8');
 
     try {
       return JSON.parse(decryptedText);
@@ -134,17 +209,59 @@ export class WxPayV3 {
   }
 
   /**
+   * @desc 一站式解析微信支付/退款/转账回调（自动验签 + AES-256-GCM 解密）
+   * @param headers {INotifyHeaders} HTTP 回调请求头（兼容大小写键名）
+   * @param rawBody {string | object} 回调原始请求体字符串（强烈推荐传 rawBody，兼容 object）
+   * @param platformPublicKey {string} 可选，微信支付平台证书公钥或微信支付公钥
+   * @return INotifyResult<T> 包含外层事件 event 与解密后的业务数据 data
+   */
+  parseNotify<T = Record<string, any> | string>(
+    headers: INotifyHeaders,
+    rawBody: string | object,
+    platformPublicKey?: string
+  ): INotifyResult<T> {
+    const normalizedHeaders: Record<string, string> = {};
+    for (const key of Object.keys(headers || {})) {
+      const value = headers[key];
+      normalizedHeaders[key.toLowerCase()] = Array.isArray(value) ? value[0] : (value || '');
+    }
+
+    const signature = normalizedHeaders['wechatpay-signature'];
+    const timestamp = normalizedHeaders['wechatpay-timestamp'];
+    const nonce = normalizedHeaders['wechatpay-nonce'];
+
+    if (!signature || !timestamp || !nonce) {
+      throw new Error('缺少必要的微信支付回调签名请求头（wechatpay-signature / wechatpay-timestamp / wechatpay-nonce）');
+    }
+
+    const isValid = this.verifySignature(signature, timestamp, nonce, rawBody, platformPublicKey);
+    if (!isValid) {
+      throw new Error('微信支付回调签名验证失败');
+    }
+
+    const event = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody;
+    const resource = event && event.resource;
+    if (!resource || !resource.ciphertext || !resource.nonce) {
+      throw new Error('微信支付回调报文缺少 resource 加密字段');
+    }
+
+    const data = this.decryptAES(
+      resource.ciphertext,
+      resource.associated_data || '',
+      resource.nonce
+    ) as T;
+
+    return { event, data };
+  }
+
+  /**
    * @desc 生成订单号(使用uuid确保唯一性)
    * @return string
    * @author chenbz
    * @date 2022-09-28
    */
   createOrderNo(): string {
-    const newUuid: any = uuid();
-
-    const outTradeNo = newUuid.replaceAll("-", "");
-
-    return outTradeNo;
+    return crypto.randomUUID().replace(/-/g, '');
   }
 
   /**
@@ -179,13 +296,13 @@ export class WxPayV3 {
       }
     };
 
-    const postData = Object.assign({}, data, options)
+    const postData = Object.assign({}, data, options);
 
     const headers = {
       Authorization: this.getAuthorization('POST', url, postData),
-    }
+    };
 
-    return request.post(url, data, headers);
+    return request.post(url, postData, headers);
   }
 
   /**
@@ -251,7 +368,7 @@ export class WxPayV3 {
    * @author chenbz
    * @date 2022-09-28
    */
-  h5Pay(outTradeNo: string, amountTotal: number, description: string, payerClientIp: string = '127.0.0.1', options?: any): Promise<{ h5_url: string }> {
+  h5Pay(outTradeNo: string, amountTotal: number, description: string, payerClientIp: string = '127.0.0.1', options?: any): Promise<IResponse<{ h5_url: string }>> {
 
     const { appId, mchId, payNotifyUrl } = this.config;
 
@@ -275,13 +392,13 @@ export class WxPayV3 {
       }
     };
 
-    const postData = Object.assign({}, data, options)
+    const postData = Object.assign({}, data, options);
 
     const headers = {
       Authorization: this.getAuthorization('POST', url, postData),
-    }
+    };
 
-    return request.post(url, data, headers);
+    return request.post(url, postData, headers);
   }
 
   /**
@@ -290,11 +407,11 @@ export class WxPayV3 {
    * @param amountTotal {number} 订单总金额(单位:分)
    * @param description {string} 商品描述
    * @param options {any} 选项 => 可覆盖已有参数
-   * @return string
+   * @return Promise<IResponse<{ code_url: string }>>
    * @author chenbz
    * @date 2022-09-28
    */
-  nativePay(outTradeNo: string, amountTotal: number, description: string, options?: any): Promise<{ code_url: string }> {
+  nativePay(outTradeNo: string, amountTotal: number, description: string, options?: any): Promise<IResponse<{ code_url: string }>> {
 
     const { appId, mchId, payNotifyUrl } = this.config;
 
@@ -312,13 +429,13 @@ export class WxPayV3 {
       },
     };
 
-    const postData = Object.assign({}, data, options)
+    const postData = Object.assign({}, data, options);
 
     const headers = {
       Authorization: this.getAuthorization('POST', url, postData),
-    }
+    };
 
-    return request.post(url, data, headers);
+    return request.post(url, postData, headers);
   }
 
   /**
@@ -327,11 +444,11 @@ export class WxPayV3 {
    * @param amountTotal {number} 订单总金额(单位:分)
    * @param description {string} 商品描述
    * @param options {any} 选项 => 可覆盖已有参数
-   * @return string
+   * @return Promise<IResponse<{ prepay_id: string }>>
    * @author chenbz
    * @date 2022-09-28
    */
-  appPay(outTradeNo: string, amountTotal: number, description: string, options?: any): Promise<{ prepay_id: string }> {
+  appPay(outTradeNo: string, amountTotal: number, description: string, options?: any): Promise<IResponse<{ prepay_id: string }>> {
 
     const { appId, mchId, payNotifyUrl } = this.config;
 
@@ -349,13 +466,55 @@ export class WxPayV3 {
       },
     };
 
-    const postData = Object.assign({}, data, options)
+    const postData = Object.assign({}, data, options);
 
     const headers = {
       Authorization: this.getAuthorization('POST', url, postData),
-    }
+    };
 
-    return request.post(url, data, headers);
+    return request.post(url, postData, headers);
+  }
+
+  /**
+   * @desc 生成 App 端调起微信支付所需的完整签名参数
+   * @param prepayId {string} 预支付交易会话ID（由 appPay 接口返回）
+   * @return IAppPayParams
+   */
+  getAppPayParams(prepayId: string): IAppPayParams {
+    const { appId, mchId } = this.config;
+
+    const timeStamp = date.getTimestamp10();
+    const nonceStr = random.str(32);
+
+    const signatureData = {
+      appId,
+      timeStamp,
+      nonceStr,
+      prepayId,
+    };
+
+    return {
+      appid: appId,
+      partnerid: mchId,
+      prepayid: prepayId,
+      package: 'Sign=WXPay',
+      noncestr: nonceStr,
+      timestamp: timeStamp,
+      sign: this.createSignature(signatureData),
+    };
+  }
+
+  /**
+   * @desc App 下单并直接返回客户端调起微信支付的签名参数
+   * @param outTradeNo {string} 商户订单号 => 可调用"createOrderNo()"方法生成
+   * @param amountTotal {number} 订单总金额(单位:分)
+   * @param description {string} 商品描述
+   * @param options {any} 选项 => 可覆盖已有参数
+   * @return Promise<IAppPayParams>
+   */
+  async appPaySign(outTradeNo: string, amountTotal: number, description: string, options?: any): Promise<IAppPayParams> {
+    const { data: { prepay_id: prepayId } } = await this.appPay(outTradeNo, amountTotal, description, options);
+    return this.getAppPayParams(prepayId);
   }
 
   /**
@@ -423,8 +582,8 @@ export class WxPayV3 {
    * @desc 退款
    * @param refundWay {IRefundWay} 退款方式 => 微信支付订单号 || 商户订单号
    * @param outRefundNo {string} 商户退款单号 => 可调用"createOrderNo()"方法生成
-   * @param amountRefund {number} 退款金额
-   * @param amountTotal {number} 原订单金额
+   * @param amountTotal {number} 原订单金额(单位:分)
+   * @param amountRefund {number} 退款金额(单位:分)
    * @param options {any} 选项 => 可覆盖已有参数
    * @return object
    * @author chenbz
@@ -445,23 +604,23 @@ export class WxPayV3 {
         total: amountTotal,
         currency: 'CNY'
       },
-    }
+    };
 
-    const postData = Object.assign({}, data, options)
+    const postData = Object.assign({}, data, options);
 
     const headers = {
       Authorization: this.getAuthorization('POST', url, postData),
-    }
+    };
 
-    return request.post(url, data, headers);
+    return request.post(url, postData, headers);
   }
 
   /**
    * @desc 根据"微信支付订单号"退款
    * @param transactionId {string} 微信支付订单号
    * @param outRefundNo {string} 商户退款单号 => 可调用"createOrderNo()"方法生成
-   * @param amountRefund {number} 退款金额
-   * @param amountTotal {number} 原订单金额
+   * @param amountTotal {number} 原订单金额(单位:分)
+   * @param amountRefund {number} 退款金额(单位:分)
    * @param options {any} 选项 => 可覆盖已有参数
    * @return object
    * @author chenbz
@@ -469,15 +628,15 @@ export class WxPayV3 {
    */
   refundDomesticByTransactionId(transactionId: string, outRefundNo: string, amountTotal: number, amountRefund: number, options?: any): Promise<any> {
 
-    return this.refundDomestic({ transaction_id: transactionId }, outRefundNo, amountRefund, amountTotal, options);
+    return this.refundDomestic({ transaction_id: transactionId }, outRefundNo, amountTotal, amountRefund, options);
   }
 
   /**
    * @desc 根据"商户订单号"退款
    * @param outTradeNo {string} 商户订单号
    * @param outRefundNo {string} 商户退款单号 => 可调用"createOrderNo()"方法生成
-   * @param amountRefund {number} 退款金额
-   * @param amountTotal {number} 原订单金额
+   * @param amountTotal {number} 原订单金额(单位:分)
+   * @param amountRefund {number} 退款金额(单位:分)
    * @param options {any} 选项 => 可覆盖已有参数
    * @return object
    * @author chenbz
@@ -485,7 +644,7 @@ export class WxPayV3 {
    */
   refundDomesticByOutTradeNo(outTradeNo: string, outRefundNo: string, amountTotal: number, amountRefund: number, options?: any): Promise<any> {
 
-    return this.refundDomestic({ out_trade_no: outTradeNo }, outRefundNo, amountRefund, amountTotal, options);
+    return this.refundDomestic({ out_trade_no: outTradeNo }, outRefundNo, amountTotal, amountRefund, options);
   }
 
   /**
@@ -604,16 +763,25 @@ export class WxPayV3 {
    * @date 2022-09-29
    */
   transferBatches(outBatchNo: string, batchName: string, batchRemark: string, transferDetailList: ITransferDetailItem[], options?: any): Promise<any> {
-    const { appId, mchId, payNotifyUrl } = this.config;
+    const { appId, mchId, payNotifyUrl, platformCertSerialNo } = this.config;
 
     const url = '/v3/transfer/batches';
 
     const totalNum = transferDetailList.length;
 
     let totalAmount: number = 0;
+    let hasEncryptedField = false;
 
-    transferDetailList.forEach((transferDetail: ITransferDetailItem) => {
+    const processedDetailList = transferDetailList.map((transferDetail: ITransferDetailItem) => {
       totalAmount += Number(transferDetail.transfer_amount);
+      if (transferDetail.user_name) {
+        hasEncryptedField = true;
+        return {
+          ...transferDetail,
+          user_name: this.encryptSensitiveData(transferDetail.user_name),
+        };
+      }
+      return { ...transferDetail };
     });
 
     const data = {
@@ -625,16 +793,78 @@ export class WxPayV3 {
       total_amount: totalAmount,
       total_num: totalNum,
       notify_url: payNotifyUrl,
-      transfer_detail_list: transferDetailList
+      transfer_detail_list: processedDetailList
     };
 
-    const postData = Object.assign({}, data, options)
+    const postData = Object.assign({}, data, options);
 
-    const headers = {
+    const headers: Record<string, string> = {
       Authorization: this.getAuthorization('POST', url, postData),
+    };
+
+    if (hasEncryptedField && platformCertSerialNo) {
+      headers['Wechatpay-Serial'] = platformCertSerialNo;
     }
 
-    return request.post(url, data, headers);
+    return request.post(url, postData, headers);
+  }
+
+  /**
+   * @desc 发起新版商家转账（用户确认收款模式）
+   * @param params {ITransferBillParams} 转账参数（user_name 传明文即可，SDK 自动加密并附带 Wechatpay-Serial 头）
+   * @return Promise<IResponse<any>>
+   */
+  createTransferBill(params: ITransferBillParams): Promise<IResponse<any>> {
+    const { appId, payNotifyUrl, platformCertSerialNo } = this.config;
+
+    const url = '/v3/fund-app/mch-transfer/transfer-bills';
+
+    const postData: Record<string, any> = {
+      appid: appId,
+      ...(payNotifyUrl ? { notify_url: payNotifyUrl } : {}),
+      ...params,
+    };
+
+    const headers: Record<string, string> = {};
+
+    if (postData.user_name) {
+      postData.user_name = this.encryptSensitiveData(postData.user_name);
+      if (platformCertSerialNo) {
+        headers['Wechatpay-Serial'] = platformCertSerialNo;
+      }
+    }
+
+    return this.request('POST', url, postData, headers);
+  }
+
+  /**
+   * @desc 根据商户单号查询新版商家转账单
+   * @param outBillNo {string} 商户单号
+   * @return Promise<IResponse<any>>
+   */
+  getTransferBillByOutBillNo(outBillNo: string): Promise<IResponse<any>> {
+    const url = `/v3/fund-app/mch-transfer/transfer-bills/out-bill-no/${outBillNo}`;
+    return this.request('GET', url);
+  }
+
+  /**
+   * @desc 根据微信转账单号查询新版商家转账单
+   * @param transferBillNo {string} 微信转账单号
+   * @return Promise<IResponse<any>>
+   */
+  getTransferBillByNo(transferBillNo: string): Promise<IResponse<any>> {
+    const url = `/v3/fund-app/mch-transfer/transfer-bills/transfer-bill-no/${transferBillNo}`;
+    return this.request('GET', url);
+  }
+
+  /**
+   * @desc 撤销新版商家转账单（用户确认收款前可撤销）
+   * @param outBillNo {string} 商户单号
+   * @return Promise<IResponse<any>>
+   */
+  cancelTransferBill(outBillNo: string): Promise<IResponse<any>> {
+    const url = `/v3/fund-app/mch-transfer/transfer-bills/out-bill-no/${outBillNo}/cancel`;
+    return this.request('POST', url);
   }
 
   /**
@@ -654,3 +884,5 @@ export class WxPayV3 {
   }
 
 }
+
+export = WxPayV3;
